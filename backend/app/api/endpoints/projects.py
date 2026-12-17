@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select, func
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -7,6 +7,7 @@ from app.core.response import success, fail
 from app.models.project_model import Project, ProjectMember, ProjectVersion
 from app.models.requirement_model import Requirement, RequirementNodeMember
 from app.models.hr_model import Employee
+from app.services.overview import project_overview
 from app.util.time_utils import now_str
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -42,12 +43,29 @@ async def _project_dict(p: Project, db: AsyncSession) -> dict:
 
 @router.get("")
 async def list_projects(
+    request: Request,
+    keyword: str = "", owner: str = "", version: str = "", starred: bool = False,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: str = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.core.project_scope import memberships
+    uid = request.state.identity["user_id"]
+    stars = set(await db.scalars(text("SELECT project_id FROM project_stars WHERE user_id=:uid"), {"uid":uid}))
+    roles = dict((await db.execute(select(ProjectMember.project_id, ProjectMember.role).where(
+        ProjectMember.user_id == uid))).all())
     base = select(Project)
+    if keyword:
+        base = base.where(Project.name.icontains(keyword, autoescape=True))
+    if owner:
+        base = base.where(Project.owner_id.in_(select(Employee.id).where(Employee.name.icontains(owner, autoescape=True))))
+    if version:
+        base = base.where(Project.id.in_(select(ProjectVersion.project_id).where(ProjectVersion.name.icontains(version, autoescape=True))))
+    if starred:
+        base = base.where(Project.id.in_(stars))
+    if memberships.get() is not None:
+        base = base.where(Project.id.in_(memberships.get()))
     if status:
         base = base.where(Project.status == status)
 
@@ -61,7 +79,7 @@ async def list_projects(
 
     items = []
     for p in projects:
-        items.append(await _project_dict(p, db))
+        items.append({**await _project_dict(p, db), "starred":p.id in stars, "my_role":roles.get(p.id)})
 
     return success({
         "total": total, "page": page, "page_size": page_size,
@@ -116,6 +134,8 @@ async def delete_project(project_id: int, db: AsyncSession = Depends(get_db)):
     project = await db.get(Project, project_id)
     if not project:
         return fail("项目不存在")
+    await db.execute(text("DELETE FROM project_stars WHERE project_id=:pid"),{"pid":project_id})
+    await db.execute(text("DELETE FROM project_events WHERE project_id=:pid"),{"pid":project_id})
     await db.delete(project)
     await db.commit()
     return success(None)
@@ -176,6 +196,11 @@ async def list_members(project_id: int, db: AsyncSession = Depends(get_db)):
 @router.post("/{project_id}/members")
 async def add_member(project_id: int, body: dict, db: AsyncSession = Depends(get_db)):
     employee_id = body.get("employee_id")
+    emp = await db.get(Employee, employee_id) if employee_id else None
+    if not emp or not emp.user_id or emp.user_id != body.get("user_id") or emp.status != "active":
+        return fail("请选择有账号的在职员工")
+    if body.get("role", "tester") not in ("manager","developer","tester","product","viewer"):
+        return fail("无效项目角色")
     if employee_id:
         existing = await db.execute(
             select(ProjectMember).where(
@@ -191,7 +216,7 @@ async def add_member(project_id: int, body: dict, db: AsyncSession = Depends(get
         project_id=project_id,
         user_id=body.get("user_id"),
         employee_id=employee_id,
-        role=body.get("role", "developer"),
+        role=body.get("role", "tester"),
         created_at=ts, updated_at=ts,
     )
     db.add(member)
@@ -316,3 +341,8 @@ async def project_test_schedule(project_id: int, db: AsyncSession = Depends(get_
         "requirements": items,
         "date_range": {"start": global_min_date, "end": global_max_date} if global_min_date else None,
     })
+
+
+@router.get("/{project_id}/overview")
+async def get_overview(project_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    return success(await project_overview(db, project_id, request.state.identity["user_id"]))

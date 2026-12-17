@@ -6,11 +6,12 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = "herms"
     LLM_BASE_URL: str = "http://127.0.0.1:8642/v1"
     LLM_MODEL: str = "herms"
+    COOKIE_SECURE: bool = False
     SQLITE_DB_PATH: str = "./data/app.db"
     JWT_SECRET_KEY: str = "please-change-this-secret"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_DAYS: int = 15
-    APP_BASE_URL: str = "http://127.0.0.1:8001"
+    APP_BASE_URL: str = "http://127.0.0.1:3008"
     MCP_REQUEST_TIMEOUT_SECONDS: int = 20
 
     FEISHU_MCP_BASE_URL: str = ""
@@ -159,8 +160,10 @@ _WEAK_JWT_SECRETS = {
     "",
 }
 if settings.JWT_SECRET_KEY in _WEAK_JWT_SECRETS or len(settings.JWT_SECRET_KEY) < 32:
+    import secrets
     import warnings
+    settings.JWT_SECRET_KEY = secrets.token_urlsafe(48)
     warnings.warn(
-        "JWT_SECRET_KEY 太弱或使用默认值，请在 .env 中设置 ≥32 字符的安全密钥！",
+        "已使用临时 JWT 密钥，重启后会话失效。请配置至少 32 字符的 JWT_SECRET_KEY。",
         stacklevel=1,
     )

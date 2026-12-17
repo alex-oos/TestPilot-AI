@@ -72,12 +72,15 @@ async def _persist_adopted_cases_to_library(
         if not title:
             continue
 
+        review_id = str(item["id"])
         stmt = (
             select(TestCase)
             .options(selectinload(TestCase.steps))
             .where(
                 TestCase.task_id == task_id,
-                TestCase.title == title,
+                TestCase.project_id == project_id,
+                (TestCase.review_id == review_id) |
+                (TestCase.review_id.is_(None) & (TestCase.title == title)),
                 TestCase.source == "ai",
             )
         )
@@ -94,6 +97,7 @@ async def _persist_adopted_cases_to_library(
             case.steps.clear()
             updated += 1
 
+        case.review_id = review_id
         case.title = title
         case.module = str(item.get("module") or "默认模块")
         case.priority = str(item.get("priority") or "medium")
@@ -501,6 +505,8 @@ async def update_review_cases(task_id: str, reviewed_cases: list[dict], db: Asyn
             }
         )
 
+    if len({str(item["id"]) for item in normalized_cases}) != len(normalized_cases):
+        raise HTTPException(status_code=422, detail="评审用例编号必须唯一")
     adopted_cases = [item for item in normalized_cases if item.get("adoption_status") == "accepted"]
     rejected_count = len(normalized_cases) - len(adopted_cases)
     kb_adopted = {"case_count": 0, "error": None}
@@ -551,7 +557,7 @@ async def update_review_cases(task_id: str, reviewed_cases: list[dict], db: Asyn
             db,
             task_id=task_id,
             cases=adopted_cases,
-            project_id=upload_meta.get("project_id"),
+            project_id=task.get("project_id") or upload_meta.get("project_id"),
             requirement_id=upload_meta.get("requirement_id"),
         )
         logger.info(
@@ -562,7 +568,10 @@ async def update_review_cases(task_id: str, reviewed_cases: list[dict], db: Asyn
             library_adopted.get("updated", 0),
         )
 
-    await task_service.update_phase(task_id, "generation", "completed", {"cases": adopted_cases})
+    generation = ((task.get("phases") or {}).get("generation") or {}).get("data")
+    generation = dict(generation) if isinstance(generation, dict) else {}
+    generation["cases"] = adopted_cases
+    await task_service.update_phase(task_id, "generation", "completed", generation)
     await task_service.set_task_mindmap(task_id, convert_cases_to_mindmap(adopted_cases))
 
     review_phase = (task.get("phases") or {}).get("review") or {}
@@ -575,7 +584,7 @@ async def update_review_cases(task_id: str, reviewed_cases: list[dict], db: Asyn
     review_detail["rejected_count"] = rejected_count
     await task_service.update_phase(task_id, "review", "completed", {"review": review_detail})
 
-    decision_status = "accepted" if rejected_count == 0 else "partially_accepted"
+    decision_status = ("accepted" if rejected_count == 0 else "partially_accepted") if adopted_cases else "rejected"
     await task_service.set_task_decision(
         task_id,
         decision_status=decision_status,

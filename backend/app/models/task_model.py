@@ -8,6 +8,7 @@ class Task(Base):
     __tablename__ = "tasks"
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[Optional[int]] = mapped_column(nullable=True)
     task_name: Mapped[Optional[str]] = mapped_column(String, index=True, nullable=True)
     user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
     source_type: Mapped[Optional[str]] = mapped_column(String, nullable=True)

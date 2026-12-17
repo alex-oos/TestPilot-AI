@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def get_upload_root() -> Path:
-    root = Path(__file__).resolve().parents[2] / "data" / "uploads"
+    root = Path(os.getenv("TESTPILOT_UPLOAD_DIR") or Path(__file__).resolve().parents[2] / "data" / "uploads")
     root.mkdir(parents=True, exist_ok=True)
     return root
 

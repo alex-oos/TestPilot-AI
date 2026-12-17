@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select, func, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,6 +10,8 @@ from app.core.response import success, fail
 from app.models.project_model import Project
 from app.models.requirement_model import Requirement, RequirementTrace, RequirementNodeMember
 from app.models.hr_model import Employee, Schedule
+from app.services.collaboration import log_event, release_check
+from app.services.overview import requirement_quality
 from app.util.time_utils import now_str
 
 FINAL_REQ_NODE = "regression"
@@ -22,11 +24,19 @@ async def list_requirements(
     project_id: int = Query(None),
     status: str = Query(None),
     priority: str = Query(None),
+    keyword: str = "",
+    version_id: int | None = None, assignee_id: int | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     base = select(Requirement)
+    if keyword:
+        base = base.where(Requirement.title.icontains(keyword, autoescape=True))
+    if version_id:
+        base = base.where(Requirement.version_id == version_id)
+    if assignee_id:
+        base = base.where(Requirement.assignee_id == assignee_id)
     if project_id:
         base = base.where(Requirement.project_id == project_id)
     if status:
@@ -58,7 +68,7 @@ async def list_requirements(
 
 
 @router.post("")
-async def create_requirement(body: dict, db: AsyncSession = Depends(get_db)):
+async def create_requirement(request: Request, body: dict, db: AsyncSession = Depends(get_db)):
     ts = now_str()
     project_activated = False
 
@@ -86,7 +96,16 @@ async def create_requirement(body: dict, db: AsyncSession = Depends(get_db)):
         test_owner_id=body.get("test_owner_id"),
         created_at=ts, updated_at=ts,
     )
+    if req.status not in NODE_LABEL:
+        return fail("无效需求节点")
     db.add(req)
+    await db.flush()
+    if req.status in ("released", "regression"):
+        from app.services.collaboration import blockers
+        if await blockers(db, pid):
+            return fail("存在未关闭的高危缺陷，请先创建评审需求")
+    await log_event(db, request.state.identity["user"], pid, "创建需求", "requirement", req.id,
+                    {"title":req.title,"status":req.status,"assignee_id":req.assignee_id})
     await db.commit()
     await db.refresh(req)
     return success({"id": req.id, "title": req.title, "project_activated": project_activated})
@@ -111,13 +130,22 @@ async def get_requirement(req_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/{req_id}")
-async def update_requirement(req_id: int, body: dict, db: AsyncSession = Depends(get_db)):
+async def update_requirement(request: Request, req_id: int, body: dict, db: AsyncSession = Depends(get_db)):
     req = await db.get(Requirement, req_id)
     if not req:
         return fail("需求不存在")
+    if "status" in body and body["status"] not in NODE_LABEL:
+        return fail("无效需求节点")
+    await release_check(db, request, req, body)
+    changes = {}
     for field in ("title", "description", "priority", "status", "req_type", "assignee_id", "source", "version_id", "project_id", "product_owner_id", "dev_owner_id", "test_owner_id"):
         if field in body:
+            old = getattr(req, field)
+            if old != body[field]:
+                changes[field] = [old, body[field]]
             setattr(req, field, body[field])
+    if changes:
+        await log_event(db, request.state.identity["user"], req.project_id, "变更需求", "requirement", req.id, changes)
     req.updated_at = now_str()
     await db.commit()
 
@@ -143,6 +171,12 @@ async def delete_requirement(req_id: int, db: AsyncSession = Depends(get_db)):
     req = await db.get(Requirement, req_id)
     if not req:
         return fail("需求不存在")
+    from sqlalchemy import text
+    await db.execute(text("DELETE FROM project_events WHERE subject='requirement' AND target=:id AND project_id=:pid"),
+                     {"id":req.id,"pid":req.project_id})
+    await db.execute(sa_delete(RequirementNodeMember).where(RequirementNodeMember.requirement_id==req.id))
+    await db.execute(sa_delete(Schedule).where(Schedule.project_id==req.project_id,
+                     Schedule.description.startswith(f"[req_node:{req.id}:",autoescape=True)))
     await db.delete(req)
     await db.commit()
     return success(None)
@@ -205,7 +239,16 @@ async def save_node_members(req_id: int, node: str, body: dict, db: AsyncSession
 
     ts = now_str()
     members_data = body.get("members", [])
-    planned_time = body.get("planned_time", "")
+    if node not in NODE_LABEL:
+        return fail("未知排期节点")
+    planned_time = body.get("planned_time") or ""
+    if planned_time:
+        try:
+            start, end = [datetime.strptime(d.strip(), "%Y-%m-%d") for d in planned_time.replace(" - ", "~").split("~")]
+            if not 0 <= (end - start).days <= 366:
+                return fail("结束日期需在开始日期之后且跨度不超过一年")
+        except ValueError:
+            return fail("日期格式应为 YYYY-MM-DD ~ YYYY-MM-DD")
     created = []
     for m in members_data:
         nm = RequirementNodeMember(
@@ -216,47 +259,44 @@ async def save_node_members(req_id: int, node: str, body: dict, db: AsyncSession
         )
         db.add(nm)
         created.append(nm)
-    await db.commit()
+    await db.flush()
 
     # ---- 自动同步排期日历 ----
     source_tag = f"[req_node:{req_id}:{node}]"
     old_scheds = await db.execute(
-        select(Schedule).where(Schedule.description.like(f"{source_tag}%"))
+        select(Schedule).where(Schedule.project_id == req.project_id, Schedule.description.startswith(source_tag, autoescape=True))
     )
     for s in old_scheds.scalars().all():
         await db.delete(s)
     await db.flush()
 
     if planned_time and members_data:
-        parts = planned_time.split("~")
-        if len(parts) < 2:
-            parts = planned_time.split(" - ")
-        if len(parts) == 2:
-            try:
-                start_dt = datetime.strptime(parts[0].strip(), "%Y-%m-%d")
-                end_dt = datetime.strptime(parts[1].strip(), "%Y-%m-%d")
-            except ValueError:
-                start_dt = end_dt = None
-
-            if start_dt and end_dt:
-                node_label = NODE_LABEL.get(node, node)
-                emp_ids = list({m.get("employee_id") for m in members_data if m.get("employee_id")})
-                current = start_dt
-                while current <= end_dt:
-                    date_str = current.strftime("%Y-%m-%d")
-                    if current.weekday() < 5:  # skip weekends
-                        for eid in emp_ids:
-                            schedule = Schedule(
-                                employee_id=eid,
-                                project_id=req.project_id,
-                                title=f"{req.title} - {node_label}",
-                                schedule_date=date_str,
-                                schedule_type="work",
-                                description=f"{source_tag} 需求#{req_id}",
-                                created_at=ts, updated_at=ts,
-                            )
-                            db.add(schedule)
-                    current += timedelta(days=1)
-                await db.commit()
-
+        start_dt, end_dt = start, end
+        node_label = NODE_LABEL.get(node, node)
+        emp_ids = list({m.get("employee_id") for m in members_data if m.get("employee_id")})
+        current = start_dt
+        while current <= end_dt:
+            date_str = current.strftime("%Y-%m-%d")
+            if current.weekday() < 5:  # skip weekends
+                for eid in emp_ids:
+                    schedule = Schedule(
+                        employee_id=eid,
+                        project_id=req.project_id,
+                        title=f"{req.title} - {node_label}",
+                        schedule_date=date_str,
+                        schedule_type="work",
+                        description=f"{source_tag} 需求#{req_id}",
+                        created_at=ts, updated_at=ts,
+                    )
+                    db.add(schedule)
+            current += timedelta(days=1)
+    await db.commit()
     return success({"node": node, "count": len(created)})
+
+
+@router.get("/{req_id}/quality")
+async def get_quality(req_id: int, db: AsyncSession = Depends(get_db)):
+    req = await db.get(Requirement, req_id)
+    if not req or req.project_id is None:
+        return fail("需求未关联项目")
+    return success(await requirement_quality(db, req.project_id, req_id))

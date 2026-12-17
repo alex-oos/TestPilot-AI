@@ -40,6 +40,8 @@ async def _execute_sql_file(conn, sql_path: Path) -> None:
         try:
             await conn.execute(text(stmt))
         except Exception as e:
+            if sql_path.parent == MIGRATIONS_DIR:
+                raise
             logger.warning(f"SQL 执行跳过 ({sql_path.name}): {stmt[:80]}... | {e}")
 
 
@@ -180,5 +182,8 @@ async def init_db() -> None:
         await _init_schema(conn)
         await _run_migrations(conn)
 
-    await user_domain.ensure_user("admin", password="123456")
+    import os
+    password = os.getenv("TESTPILOT_ADMIN_PASSWORD")
+    if password:
+        await user_domain.ensure_user("admin", password=password)
     logger.info("SQLAlchemy initialized")

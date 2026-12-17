@@ -62,3 +62,6 @@ coverage>=7.4
 # 仅 Linux/Mac 使用（避免在 Windows 安装时触发 uvloop 的不支持报错）
 uvloop==0.22.1; sys_platform != "win32"
 httptools==0.7.1; sys_platform != "win32"
+
+greenlet>=3.2,<4
+openpyxl>=3.1.5,<4

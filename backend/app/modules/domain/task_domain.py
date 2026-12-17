@@ -187,6 +187,7 @@ async def get_task_record(task_id: str) -> Optional[Dict[str, Any]]:
 
     return {
         "id": task.id,
+        "project_id": task.project_id,
         "task_name": task.task_name,
         "user_id": task.user_id,
         "source_type": task.source_type,

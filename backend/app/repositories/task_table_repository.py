@@ -3,6 +3,7 @@ from typing import Optional
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.project_scope import project, memberships
 from app.models import Task, User
 
 
@@ -26,6 +27,7 @@ class TaskTableRepository:
     ) -> Task:
         row = Task(
             id=task_id,
+            project_id=project.get(),
             task_name=task_name,
             user_id=user_id,
             source_type=source_type,
@@ -66,6 +68,10 @@ class TaskTableRepository:
         submitter: Optional[str],
     ):
         stmt = select(Task, User.username).outerjoin(User, Task.user_id == User.id)
+        if project.get() is not None:
+            stmt = stmt.where(Task.project_id == project.get())
+        elif memberships.get() is not None:
+            stmt = stmt.where(Task.project_id.in_(memberships.get()))
         if task_name:
             stmt = stmt.where(Task.task_name.like(f"%{task_name}%"))
         if task_id:

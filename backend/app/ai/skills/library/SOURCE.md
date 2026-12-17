@@ -1,53 +1,32 @@
-# QA Skills Library
+# QA 技能库来源与维护
 
-本目录的 skill 复制自开源项目 [naodeng/awesome-qa-skills](https://github.com/naodeng/awesome-qa-skills)
-（中文版 `skills/zh/testing-types/...` 与 `skills/zh/testing-workflows/...`），仅用于驱动本项目内的 LLM 调用。
+[AI 集成](../../../../../docs/ai.md) · [加载器](../loader.py) · [团队补充资源](_overlays/README.md)
 
-## 集成关系
+本目录以 [naodeng/awesome-qa-skills](https://github.com/naodeng/awesome-qa-skills) 的中文测试技能为基础，来源包括 `skills/zh/testing-types/` 和 `skills/zh/testing-workflows/`。这里的技能服务于 TestPilot 运行时。仓库开发规范见根目录 [AGENTS.md](../../../../../AGENTS.md)。
 
-| 项目角色 | 使用 Skill |
-|---|---|
-| 需求分析（`analyze_requirements`） | `requirements-analysis-plus` |
-| 测试策略（`design_test_strategy`） | `test-strategy-plus` （结构化 JSON TestStrategyV1；关闭 STRUCTURED_STRATEGY_ENABLED 时回退 analysis+扩展段） |
-| 测试用例编写（`generate_test_cases`） | `testcase-writer-plus` |
-| 测试用例评审（`review_test_cases`） | `test-case-reviewer-plus` |
-| 评审补全（`_supplement_cases_from_review`） | `testcase-writer-plus` （复用） |
-| 智能路由（discover）| `discover-testing` |
+## 内置分工
 
-## 加载到运行时的资源
+| 环节 | 技能 | 作用 |
+| --- | --- | --- |
+| 需求分析 | [requirements-analysis-plus](requirements-analysis-plus/SKILL.md) | 提取业务规则和可测试条件 |
+| 测试策略 | [test-strategy-plus](test-strategy-plus/SKILL.md) | 结构化策略启用时生成 TestStrategyV1 |
+| 用例编写与评审补全 | [testcase-writer-plus](testcase-writer-plus/SKILL.md) | 生成步骤与预期结果，补充遗漏场景 |
+| 用例评审 | [test-case-reviewer-plus](test-case-reviewer-plus/SKILL.md) | 检查覆盖和用例质量 |
+| 智能路由 | [discover-testing](discover-testing/SKILL.md) | 按需求特征选择生成技能 |
 
-`SkillLoader` 会扫描每个 skill 目录的：
+每个技能目录的 `SKILL.md` 提供元数据和方法说明。`prompts/` 提供提示词，优先读取与技能同名的文件。`output-templates/`、`examples/` 和 `references/` 分别提供输出示例、样本与参考资料。`README.md` 用于描述展示。同步上游可能覆盖这些资源。
 
-- `SKILL.md` —— 角色定位/方法论/最低覆盖清单（含 `frontmatter`：`name` / `description` / `version` / `lang` / `tags`）
-- `prompts/*.md` —— 主 prompt（同名文件优先作为 primary）
-- `output-templates/*` —— 输出模板示例
-- `examples/*.md|*.json` —— 用于 few-shot
-- `references/**/*.md` —— 引用资料
-- `README.md` —— 描述
+## 选择修改方式
 
-## 升级方式（推荐用同步脚本）
+- 单个角色的提示词调整使用配置中心的“提示词”，模型选择使用“角色模型”。额外提示内容受 `QA_SKILL_EXTRA_PROMPT_MAX_CHARS` 限制，默认 4000 字符。
+- 团队术语、测试规范或新样例使用[叠加目录](_overlays/README.md)，便于保留主技能和后续同步能力。
+- 更新主技能时，在仓库根目录使用[同步脚本](../../../../scripts/sync_qa_skills.py)。将来源路径换成包含目标技能目录的本地路径，先检查差异。
 
 ```bash
-python backend/scripts/sync_qa_skills.py \
-  --source ~/.codex/skills/zh/testing-types \
+backend/.venv/bin/python backend/scripts/sync_qa_skills.py \
+  --source "$HOME/.codex/skills/zh/testing-types" \
   --skills requirements-analysis-plus testcase-writer-plus test-case-reviewer-plus \
-  [--dry-run]   # 仅打印 diff，不写入
+  --dry-run
 ```
 
-升级完成后调用一次 `POST /api/ai/skills/reload` 即可热重载缓存。
-
-## 项目级 Overlay（不修改主 skill 的前提下叠加）
-
-详见 `_overlays/README.md`。例：
-
-```
-library/_overlays/sample-overlay/testcase-writer-plus/prompts/team-style.md
-```
-
-启用：`backend/.env` 设置 `QA_SKILL_OVERLAY=sample-overlay`，多个用逗号分隔，按顺序叠加。
-
-## 本地自定义（业务自定义补充）
-
-不要修改 `library/` 中的文件。请在前端「配置中心 → 提示词配置 / 角色配置」中按角色追加内容，
-运行时会按 **Skill Methodology → JSON Output Contract → 业务自定义补充 → CONTAMINATION_GUARD** 顺序拼装；
-注入防御会过滤明显的 prompt-injection 关键词，并在超过 `QA_SKILL_EXTRA_PROMPT_MAX_CHARS` 时截断。
+确认来源、差异和本地定制后，移除 `--dry-run` 才会写入。`--force` 会删除目标中来源没有的文件。更新后运行[后端技能测试](../../../../README.md)。若后端直接读取更新后的文件，管理员可调用 `POST /api/ai/skills/reload` 重载。Docker 镜像内的文件变更需先重新构建部署。

@@ -78,7 +78,9 @@ def make_cache_key(
     temperature: float | None,
     response_format: Any,
 ) -> str:
+    from app.core.project_scope import project
     payload = {
+        "project_id": project.get(),
         "model": model or "",
         "messages": messages or [],
         "temperature": float(temperature) if temperature is not None else None,

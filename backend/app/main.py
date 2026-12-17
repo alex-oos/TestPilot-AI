@@ -1,10 +1,11 @@
-import os
 
 import typer
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, Request, HTTPException
+from app.api.endpoints import session, login, defects
+from app.core.access import authorize
+from app.core.response import success
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from app.application import app_settings
 from app.application.urls import urlpatterns
@@ -41,16 +42,41 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestTraceMiddleware)
     register_exception(app)
 
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/api/session", dependencies=[Depends(authorize)])
+    async def current(request: Request):
+        return success(request.state.identity)
+
+    from app.api.endpoints.collaboration import router as collaboration
+    app.include_router(collaboration, prefix="/api", dependencies=[Depends(authorize)])
+    app.include_router(session.router, prefix="/api")
     for item in urlpatterns:
         app.include_router(
             item["ApiRouter"],
+            dependencies=[] if item["ApiRouter"] is login.router else [Depends(authorize)],
             prefix=f"{app_settings.api_prefix}{item['prefix']}",
             tags=item["tags"],
         )
 
-    uploads_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
-    os.makedirs(uploads_dir, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
+    @app.get("/uploads/editor/{project_id}/{filename}", dependencies=[Depends(authorize)])
+    async def project_attachment(project_id: int, filename: str):
+        return serve_image(filename, str(project_id))
+
+
+    @app.get("/uploads/editor/{filename}", dependencies=[Depends(authorize)])
+    async def attachment(filename: str):
+        return serve_image(filename, "")
+
+    def serve_image(filename, folder):
+        from fastapi.responses import FileResponse
+        from pathlib import Path
+        file = Path(defects.UPLOAD_DIR) / folder / filename
+        if Path(filename).name != filename or not file.is_file() or file.is_symlink():
+            raise HTTPException(404)
+        return FileResponse(file, headers={"X-Content-Type-Options":"nosniff", "Content-Security-Policy":"default-src 'none'; sandbox"})
 
     return app
 

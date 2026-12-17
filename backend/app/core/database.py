@@ -2,6 +2,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from sqlalchemy import event, text
+import json
+from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
@@ -51,6 +53,19 @@ async def transactional_session():
             yield db
 
 
-async def get_db():
+async def get_db(request: Request):
     async with AsyncSessionLocal() as db:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and hasattr(request.state, "identity"):
+            from sqlalchemy import text
+            from app.util.time_utils import now_str
+
+            @event.listens_for(db.sync_session, "before_commit", once=True)
+            def record_write(session):
+                # Record only the route and resource identifiers, never form data or credentials.
+                session.execute(text("""INSERT INTO project_events
+                    (project_id,actor,kind,subject,detail,created_at)
+                    VALUES (:pid,:actor,:kind,:subject,:detail,:ts)"""), dict(
+                    pid=request.state.project_id, actor=request.state.identity["user"],
+                    kind=request.method, subject=request.scope["route"].path,
+                    detail=json.dumps(request.path_params), ts=now_str()))
         yield db

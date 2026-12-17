@@ -22,6 +22,7 @@ async def list_endpoints(project_id: int = Query(None), db: AsyncSession = Depen
     return success([{
         "id": e.id, "name": e.name, "method": e.method, "path": e.path,
         "description": e.description, "tags": e.tags,
+        "body_json": e.body_json, "headers_json": e.headers_json, "response_json": e.response_json,
     } for e in result.scalars().all()])
 
 

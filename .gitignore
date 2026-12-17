@@ -1,16 +1,6 @@
-# ========== Node.js / Vue Frontend ==========
-frontend/node_modules/
-frontend/dist/
-frontend/dist-ssr/
-frontend/.npm/
-frontend/Coverage/
-frontend/.DS_Store
-frontend/.env.local
-frontend/.env.*.local
-frontend/npm-debug.log*
-frontend/yarn-debug.log*
-frontend/yarn-error.log*
-frontend/pnpm-debug.log*
+# Next.js local settings
+/frontend/.env*
+!/frontend/.env.example
 
 # ========== Python / FastAPI Backend ==========
 # Byte-compiled / optimized / DLL files
@@ -68,3 +58,13 @@ chroma_db/
 # Temporary output files
 output.png
 .gstack/
+
+/frontend/node_modules/
+/frontend/.next/
+/frontend/*.tsbuildinfo
+/frontend/test-results/
+/frontend/playwright-report/
+/frontend/next-env.d.ts
+/backend/.pytest_cache/
+/.worktrees/
+.pnpm-store/

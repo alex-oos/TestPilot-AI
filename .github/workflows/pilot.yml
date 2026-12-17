@@ -1,0 +1,38 @@
+name: TestPilot checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt
+      - run: python -m pytest -q
+        working-directory: backend
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: npm install -g pnpm@12.26.0
+      - run: pnpm install --frozen-lockfile && pnpm typecheck && pnpm lint && pnpm test
+        working-directory: frontend
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Check production images and workflow
+        run: |
+          export JWT_SECRET_KEY="$(openssl rand -hex 32)"
+          export TESTPILOT_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+          export TESTPILOT_URL=http://127.0.0.1:3008
+          cd deploy/scripts/docker
+          docker compose up -d --build --wait
+          cd ../../../frontend
+          pnpm e2e

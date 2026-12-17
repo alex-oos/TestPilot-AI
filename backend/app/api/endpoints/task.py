@@ -29,7 +29,7 @@ async def upload_local_file(
     data = await file_service.upload_local_file_task(
         file=file,
         task_name=task_name,
-        submitter=submitter,
+        submitter=request.state.identity["user"],
     )
     return success(data, request.state.tid)
 
@@ -46,7 +46,7 @@ async def start_uploaded_task(
     data = await test_case_generation_service.start_generation_task(
         task_id=task_id,
         background_tasks=background_tasks,
-        submitter=submitter,
+        submitter=request.state.identity["user"],
     )
     return success(data, request.state.tid)
 
@@ -83,6 +83,7 @@ async def submit_generation_task_stream(
         normalized_source,
         file.filename if file else None,
     )
+    submitter = request.state.identity["user"]
     extra_meta = {}
     if project_id:
         extra_meta["project_id"] = project_id

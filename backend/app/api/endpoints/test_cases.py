@@ -1,10 +1,9 @@
 from fastapi import APIRouter, Depends, Query, Request
-import jwt
 from sqlalchemy import select, func, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.config import settings
+from app.models.defect_model import Defect
 from app.core.database import get_db
 from app.core.response import success, fail
 from app.models.test_case_model import TestCase, TestCaseStep
@@ -82,7 +81,7 @@ async def list_cases(
     if requirement_id:
         base = base.where(TestCase.requirement_id == requirement_id)
     if module:
-        base = base.where(TestCase.module == module)
+        base = base.where((TestCase.module == module) | TestCase.module.startswith(module + "/", autoescape=True))
     if priority:
         base = base.where(TestCase.priority == priority)
     if status:
@@ -178,6 +177,8 @@ async def update_case(case_id: int, body: dict, db: AsyncSession = Depends(get_d
         if field in body:
             setattr(case, field, body[field])
 
+    if case.source=="import":
+        case.status="pending_review"
     ts = now_str()
     if "steps" in body:
         case.steps.clear()
@@ -307,11 +308,14 @@ def _case_dict(c: TestCase) -> dict:
 async def list_executions(
     project_id: int = Query(None),
     status: str = Query(None),
+    keyword: str = "",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     base = select(TestExecution)
+    if keyword:
+        base = base.where(TestExecution.title.icontains(keyword, autoescape=True))
     if project_id:
         base = base.where(TestExecution.project_id == project_id)
     if status:
@@ -324,6 +328,7 @@ async def list_executions(
     total = int(r_count.scalar() or 0)
     r_data = await db.execute(data_stmt)
     items = r_data.scalars().all()
+    await _count_bugs(db, items)
     executor_names = await _executor_name_map(db, [e.executor_id for e in items if e.executor_id])
 
     return success({
@@ -406,6 +411,7 @@ async def get_execution(exec_id: int, db: AsyncSession = Depends(get_db)):
         }
 
     names = await _executor_name_map(db, [execution.executor_id] if execution.executor_id else [])
+    await _count_bugs(db, [execution])
     data = _exec_dict(execution, names)
     data["results"] = [
         {
@@ -473,6 +479,8 @@ async def update_result(
 
     ts = now_str()
     new_status = body.get("status", res.status)
+    if new_status not in {"pending", "passed", "failed", "blocked", "skipped"}:
+        return fail("未知执行结果")
     res.status = new_status
     if "actual_result" in body:
         res.actual_result = body["actual_result"]
@@ -498,6 +506,9 @@ async def update_result(
         execution.skipped_cases = sum(1 for x in all_results if x.status == "skipped")
 
         done = all(x.status != "pending" for x in all_results)
+        if not done and execution.status == "completed":
+            execution.status = "running"
+            execution.completed_at = None
         if done and execution.status == "running":
             execution.status = "completed"
             execution.completed_at = ts
@@ -566,10 +577,18 @@ async def generate_report(exec_id: int, db: AsyncSession = Depends(get_db)):
     pass_rate = round(passed / total * 100, 2) if total > 0 else 0.0
 
     ts = now_str()
+    from app.models.project_model import ProjectVersion
+    from app.models.requirement_model import Requirement
+    versions = await db.scalars(select(ProjectVersion.name).join(Requirement, Requirement.version_id == ProjectVersion.id)
+        .join(TestCase, TestCase.requirement_id == Requirement.id).where(
+            TestCase.id.in_([r.test_case_id for r in execution.results]), TestCase.project_id == execution.project_id,
+            Requirement.project_id == execution.project_id, ProjectVersion.project_id == execution.project_id
+        ).distinct().order_by(ProjectVersion.name))
+    snapshot = "、".join(versions) or "未关联版本"
     report = TestReport(
         execution_id=exec_id,
         title=f"{execution.title} - 测试报告",
-        summary=f"共 {total} 条用例，通过 {passed}，失败 {failed}，阻塞 {blocked}，跳过 {skipped}，通过率 {pass_rate}%",
+        summary=f"版本快照 {snapshot} · 共 {total} 条用例，通过 {passed}，失败 {failed}，阻塞 {blocked}，跳过 {skipped}，通过率 {pass_rate}%",
         total_cases=total,
         passed_cases=passed,
         failed_cases=failed,
@@ -585,6 +604,16 @@ async def generate_report(exec_id: int, db: AsyncSession = Depends(get_db)):
     return success(_report_dict(report))
 
 
+async def _count_bugs(db, executions):
+    query = (select(TestExecutionResult.execution_id, func.count(Defect.id))
+             .join(Defect, Defect.execution_result_id == TestExecutionResult.id)
+             .where(TestExecutionResult.execution_id.in_([item.id for item in executions]))
+             .group_by(TestExecutionResult.execution_id))
+    counts = dict((await db.execute(query)).all())
+    for item in executions:
+        item.bug_count = counts.get(item.id, 0)
+
+
 def _exec_dict(e: TestExecution, executor_names: dict[int, str] | None = None) -> dict:
     executor_names = executor_names or {}
     return {
@@ -596,6 +625,7 @@ def _exec_dict(e: TestExecution, executor_names: dict[int, str] | None = None) -
         "total_cases": e.total_cases,
         "passed_cases": e.passed_cases,
         "failed_cases": e.failed_cases,
+        "bug_count": getattr(e, "bug_count", 0),
         "blocked_cases": e.blocked_cases,
         "skipped_cases": e.skipped_cases,
         "executor_id": e.executor_id,
@@ -608,22 +638,7 @@ def _exec_dict(e: TestExecution, executor_names: dict[int, str] | None = None) -
 
 
 async def _current_user_id(request: Request, db: AsyncSession) -> int | None:
-    auth_header = request.headers.get("Authorization") or ""
-    if not auth_header.startswith("Bearer "):
-        return None
-    try:
-        payload = jwt.decode(
-            auth_header.removeprefix("Bearer ").strip(),
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM],
-        )
-    except jwt.InvalidTokenError:
-        return None
-    username = payload.get("username") or payload.get("sub")
-    if not username:
-        return None
-    result = await db.execute(select(User.id).where(User.username == username))
-    return result.scalar_one_or_none()
+    return request.state.identity["user_id"]
 
 
 async def _executor_name_map(db: AsyncSession, user_ids: list[int]) -> dict[int, str]:
@@ -649,11 +664,17 @@ async def _executor_name_map(db: AsyncSession, user_ids: list[int]) -> dict[int,
 
 @report_router.get("")
 async def list_reports(
+    keyword: str = "",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.core.project_scope import project
     base = select(TestReport)
+    if keyword:
+        base = base.where(TestReport.title.icontains(keyword, autoescape=True))
+    if project.get() is not None:
+        base = base.join(TestExecution).where(TestExecution.project_id == project.get())
     count_stmt = select(func.count()).select_from(base.subquery())
     data_stmt = base.order_by(TestReport.id.desc()).offset((page - 1) * page_size).limit(page_size)
 
@@ -682,6 +703,8 @@ async def get_report(report_id: int, db: AsyncSession = Depends(get_db)):
 
     data = _report_dict(report)
     if report.execution:
+        data["project_id"] = report.execution.project_id
+        await _count_bugs(db, [report.execution])
         data["execution"] = _exec_dict(report.execution)
     return success(data)
 

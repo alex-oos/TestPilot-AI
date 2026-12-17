@@ -54,13 +54,13 @@ cd /d "%PROJECT_ROOT%\frontend"
 
 call :kill_by_port frontend %FRONTEND_PORT%
 
-if not exist "node_modules\vite\bin\vite.js" (
+if not exist "node_modules\next\dist\bin\next" (
     echo [windows] Installing frontend dependencies...
-    call npm install
+    call pnpm install --frozen-lockfile || exit /b 1
 )
 
-if exist "%FRONTEND_PID_FILE%" del /f /q "%FRONTEND_PID_FILE%" 2>nul
-start "" /B cmd /c "node .\node_modules\vite\bin\vite.js --host 127.0.0.1 --port %FRONTEND_PORT% --strictPort"
+set "API_ORIGIN=http://127.0.0.1:%BACKEND_PORT%"
+start "" /B cmd /c "node .\node_modules\next\dist\bin\next dev --hostname 127.0.0.1 --port %FRONTEND_PORT%"
 set "FRONTEND_PID="
 for /l %%i in (1,1,15) do (
     for /f "tokens=5" %%a in ('netstat -ano ^| findstr :%FRONTEND_PORT% ^| findstr LISTENING') do (

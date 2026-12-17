@@ -105,13 +105,14 @@ start_frontend() {
     echo "[mac] Starting frontend..."
     cd "$PROJECT_ROOT/frontend"
     
-    if [[ ! -d "node_modules" ]]; then
+    if [[ ! -x "node_modules/.bin/next" ]]; then
         echo "[mac] Installing frontend dependencies..."
-        npm install
+        pnpm install --frozen-lockfile
     fi
     
     : > "$FRONTEND_LOG"
-    nohup npm run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort > "$FRONTEND_LOG" 2>&1 &
+    export API_ORIGIN="http://127.0.0.1:$BACKEND_PORT"
+    nohup pnpm exec next dev --hostname 127.0.0.1 --port "$FRONTEND_PORT" > "$FRONTEND_LOG" 2>&1 &
 
     local frontend_pid
     frontend_pid="$(wait_for_port "$FRONTEND_PORT" 20 1 || true)"

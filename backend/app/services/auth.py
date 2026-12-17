@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 import jwt
+from hashlib import sha256
 from fastapi import HTTPException
 from loguru import logger
 
@@ -10,10 +11,11 @@ from app.security.password_hasher import hash_password, verify_password
 from app.schemas.user import LoginRequest
 
 
-def _create_access_token(username: str) -> str:
+def _create_access_token(username: str, password_hash: str) -> str:
     expire_at = datetime.now(timezone.utc) + timedelta(days=settings.JWT_EXPIRE_DAYS)
     payload = {
         "sub": username,
+        "credential": sha256(password_hash.encode()).hexdigest(),
         "username": username,
         "exp": expire_at,
     }
@@ -38,11 +40,13 @@ async def authenticate_user(request: LoginRequest) -> dict:
 
     if needs_upgrade:
         try:
-            await user_store.update_user_password_hash(request.username, hash_password(request.password))
+            upgraded = hash_password(request.password)
+            await user_store.update_user_password_hash(request.username, upgraded)
+            user["password"] = upgraded
         except Exception as exc:
             logger.warning(f"Password hash upgrade failed for user {request.username}: {exc}")
 
-    token = _create_access_token(request.username)
+    token = _create_access_token(request.username, user["password"])
     logger.success(f"User {request.username} authenticated successfully.")
     return {
         "token": token,

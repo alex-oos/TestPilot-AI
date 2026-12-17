@@ -1,7 +1,7 @@
 import os
 import uuid
 
-from fastapi import APIRouter, Depends, Query, UploadFile, File
+from fastapi import Request, APIRouter, Depends, Query, UploadFile, File
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,21 +12,30 @@ from app.util.time_utils import now_str
 
 router = APIRouter(prefix="/defects", tags=["Defects"])
 
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "uploads", "editor")
+UPLOAD_DIR = os.getenv("TESTPILOT_EDITOR_DIR") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "uploads", "editor")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 @router.post("/upload/image")
 async def upload_editor_image(file: UploadFile = File(...)):
     """富文本编辑器内联图片上传"""
-    ext = os.path.splitext(file.filename or "")[1] or ".png"
+    from app.core.project_scope import project
+    from fastapi import HTTPException
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(413, "图片最大 5 MB")
+    ext = next((suffix for signature, suffix in (
+        (b"\x89PNG\r\n\x1a\n", ".png"), (b"\xff\xd8\xff", ".jpg"),
+        (b"GIF89a", ".gif"), (b"GIF87a", ".gif")) if content.startswith(signature)), None)
+    if not ext:
+        raise HTTPException(422, "仅支持 PNG、JPEG、GIF")
     unique_name = f"{uuid.uuid4().hex}{ext}"
-    file_path = os.path.join(UPLOAD_DIR, unique_name)
-    content = await file.read()
-    with open(file_path, "wb") as fp:
+    directory = os.path.join(UPLOAD_DIR, str(project.get()))
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, unique_name), "xb") as fp:
         fp.write(content)
-    url = f"/uploads/editor/{unique_name}"
-    return {"errno": 0, "data": {"url": url}}
+    url = f"/uploads/editor/{project.get()}/{unique_name}"
+    return success({"url": url})
 
 
 @router.get("")
@@ -35,11 +44,14 @@ async def list_defects(
     status: str = Query(None),
     severity: str = Query(None),
     assignee_id: int = Query(None),
+    keyword: str = "",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     base = select(Defect)
+    if keyword:
+        base = base.where(Defect.title.icontains(keyword, autoescape=True))
     if project_id:
         base = base.where(Defect.project_id == project_id)
     if status:
@@ -70,14 +82,26 @@ async def list_defects(
 
 
 @router.post("")
-async def create_defect(body: dict, db: AsyncSession = Depends(get_db)):
+async def create_defect(request: Request, body: dict, db: AsyncSession = Depends(get_db)):
     ts = now_str()
+    from app.models.execution_model import TestExecution, TestExecutionResult
+    result_id = body.get("execution_result_id")
+    case_id = body.get("test_case_id")
+    if result_id is not None:
+        result = await db.get(TestExecutionResult, result_id)
+        if not result or (case_id and case_id != result.test_case_id):
+            return fail("执行结果不匹配")
+        execution = await db.get(TestExecution, result.execution_id)
+        if not execution or execution.project_id != body.get("project_id"):
+            return fail("执行计划与项目不匹配")
+        case_id = result.test_case_id
     defect = Defect(
+        test_case_id=case_id, execution_result_id=result_id,
         project_id=body.get("project_id"), title=body.get("title", ""),
         description=body.get("description"), severity=body.get("severity", "medium"),
-        priority=body.get("priority", "medium"), status="open",
+        priority=body.get("priority", "medium"), status=body.get("status", "open"),
         defect_type=body.get("defect_type", "functional"), module=body.get("module"),
-        reporter_id=body.get("reporter_id"), assignee_id=body.get("assignee_id"),
+        reporter_id=request.state.identity["user_id"], assignee_id=body.get("assignee_id"),
         requirement_id=body.get("requirement_id"), version_id=body.get("version_id"),
         environment=body.get("environment"),
         steps_to_reproduce=body.get("steps_to_reproduce"),
@@ -122,6 +146,7 @@ async def get_defect(defect_id: int, db: AsyncSession = Depends(get_db)):
     if not defect:
         return fail("缺陷不存在")
     return success({
+        "requirement_id": defect.requirement_id, "test_case_id": defect.test_case_id, "execution_result_id": defect.execution_result_id,
         "id": defect.id, "project_id": defect.project_id, "title": defect.title,
         "description": defect.description, "severity": defect.severity,
         "priority": defect.priority, "status": defect.status,
@@ -136,13 +161,13 @@ async def get_defect(defect_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/{defect_id}")
-async def update_defect(defect_id: int, body: dict, db: AsyncSession = Depends(get_db)):
+async def update_defect(request: Request, defect_id: int, body: dict, db: AsyncSession = Depends(get_db)):
     defect = await db.get(Defect, defect_id)
     if not defect:
         return fail("缺陷不存在")
     updatable = (
         "title", "description", "severity", "priority", "status",
-        "defect_type", "module", "assignee_id", "environment",
+        "defect_type", "module", "assignee_id", "environment", "requirement_id",
         "steps_to_reproduce", "expected_result", "actual_result",
     )
     ts = now_str()
@@ -152,7 +177,7 @@ async def update_defect(defect_id: int, body: dict, db: AsyncSession = Depends(g
             new_val = body[field]
             if old_val != new_val:
                 db.add(DefectHistory(
-                    defect_id=defect_id, field=field,
+                    defect_id=defect_id, field=field, user_id=request.state.identity["user_id"],
                     old_value=str(old_val) if old_val else None,
                     new_value=str(new_val) if new_val else None,
                     created_at=ts, updated_at=ts,
@@ -162,6 +187,8 @@ async def update_defect(defect_id: int, body: dict, db: AsyncSession = Depends(g
         defect.resolved_at = ts
     if body.get("status") == "closed" and not defect.closed_at:
         defect.closed_at = ts
+    if body.get("status")=="reopened":
+        defect.closed_at = defect.resolved_at = None
     defect.updated_at = ts
     await db.commit()
     return success({"id": defect.id})
@@ -188,10 +215,10 @@ async def list_comments(defect_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/{defect_id}/comments")
-async def add_comment(defect_id: int, body: dict, db: AsyncSession = Depends(get_db)):
+async def add_comment(request: Request, defect_id: int, body: dict, db: AsyncSession = Depends(get_db)):
     ts = now_str()
     comment = DefectComment(
-        defect_id=defect_id, user_id=body.get("user_id"),
+        defect_id=defect_id, user_id=request.state.identity["user_id"],
         content=body.get("content", ""), created_at=ts, updated_at=ts,
     )
     db.add(comment)

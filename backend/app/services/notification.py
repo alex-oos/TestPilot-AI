@@ -46,7 +46,7 @@ async def notify_task_event(
     cfg = await config_center_store.get_config_center()
     notifications = cfg.get("notifications") or {}
 
-    title = "[月亮邮寄员] 任务状态通知"
+    title = "[TestPilot] 任务状态通知"
     lines: List[str] = [
         f"任务ID: {task_id}",
         f"任务状态: {task_status}",
@@ -91,16 +91,14 @@ async def notify_dingtalk_adoption_decision(
         return False
 
     base_url = settings.APP_BASE_URL.rstrip("/")
-    accept_link = f"{base_url}/api/tasks/{task_id}/decision?decision=accepted&by=dingtalk"
-    reject_link = f"{base_url}/api/tasks/{task_id}/decision?decision=rejected&by=dingtalk"
+    review_link = f"{base_url}/ai-testcase/task/{task_id}"
 
     content = (
-        "[月亮邮寄员] 用例评审已完成，请确认是否采纳\n"
+        "[TestPilot] 用例评审已完成，请确认是否采纳\n"
         f"任务ID: {task_id}\n"
         f"提交人: {submitter}\n"
         f"评审摘要: {review_summary or '无'}\n"
-        f"采纳: {accept_link}\n"
-        f"不采纳: {reject_link}"
+        f"登录后确认采纳 {review_link}"
     )
 
     payload: Dict[str, Any] = {

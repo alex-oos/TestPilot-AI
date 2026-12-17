@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from app.core.project_scope import project
 import hashlib
 import re
 import sqlite3
@@ -160,7 +161,7 @@ async def _aingest_document(
                 id=rid,
                 text=chunk,
                 metadata={
-                    "task_id": task_id,
+                    "task_id": task_id, "project_id": project.get() or 0,
                     "entry_type": "requirement_chunk",
                     "chunk_index": idx,
                     "total_chunks": len(chunks),
@@ -224,7 +225,7 @@ async def _aingest_adopted(
         docs.append(doc_text)
         ext_ids.append(f"{task_id}:adopted:{case_id}:{content_hash}")
         metas.append({
-            "task_id": task_id,
+            "task_id": task_id, "project_id": project.get() or 0,
             "entry_type": "adopted_test_case",
             "case_id": case_id,
             "case_module": module,
@@ -283,7 +284,7 @@ async def _aingest_task_summary(
         id=rid,
         text=doc,
         metadata={
-            "task_id": task_id,
+            "task_id": task_id, "project_id": project.get() or 0,
             "entry_type": "task_summary",
             "modules": modules or [],
             "case_type_counts": case_type_counts or {},
@@ -352,7 +353,9 @@ async def _asearch_similar(
     sample_chunks = chunks[:6]
     query_vectors = await embed_texts(sample_chunks)
 
-    must_filters: dict[str, Any] = {"entry_type": list(CROSS_TASK_ALLOWED_TYPES)}
+    if project.get() is None:
+        return []
+    must_filters: dict[str, Any] = {"entry_type": list(CROSS_TASK_ALLOWED_TYPES), "project_id": project.get()}
     must_not_filters: dict[str, Any] = {}
     if current_task_id:
         must_not_filters["task_id"] = current_task_id
@@ -408,7 +411,8 @@ def _run_async(coro):
     # 在事件循环中：同步包一层
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(asyncio.run, coro)
+        from contextvars import copy_context
+        future = pool.submit(copy_context().run, asyncio.run, coro)
         return future.result()
 
 
@@ -464,8 +468,7 @@ def find_similar_requirement_history(
     ))
     if hits:
         return hits
-    if bool(getattr(settings, "KB_SQL_FALLBACK_ENABLED", False)):
-        return _sql_keyword_fallback(query_text, top_k=effective_top_k)
+    # Unscoped legacy SQL history cannot be used in a project.
     return []
 
 

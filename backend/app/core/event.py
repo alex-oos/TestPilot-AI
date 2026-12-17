@@ -31,4 +31,6 @@ async def lifespan(app: FastAPI):
         logger.warning("[skill] 启动检查异常（已降级）: {}", exc)
     logger.info("Application started up successfully.")
     yield
+    from app.core.database import async_engine
+    await async_engine.dispose()
     logger.info("Application shutting down.")

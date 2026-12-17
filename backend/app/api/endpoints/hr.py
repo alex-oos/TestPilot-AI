@@ -1,8 +1,7 @@
-import random
-import string
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import select, text, delete
+from app.models.project_model import ProjectMember
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -43,7 +42,7 @@ async def list_employees(team_id: int = Query(None), db: AsyncSession = Depends(
 async def create_employee(body: dict, db: AsyncSession = Depends(get_db)):
     ts = now_str()
     emp = Employee(
-        user_id=body.get("user_id"), name=body.get("name", ""),
+        user_id=None, name=body.get("name", ""),
         email=body.get("email"), phone=body.get("phone"),
         position=body.get("position"), department=body.get("department"),
         team_id=body.get("team_id"), status=body.get("status", "active"),
@@ -66,107 +65,15 @@ async def update_employee(emp_id: int, body: dict, db: AsyncSession = Depends(ge
     for field in _ALL_EMP_FIELDS:
         if field in body:
             setattr(emp, field, body[field])
+    if emp.status != "active" and emp.user_id:
+        account = await db.get(User, emp.user_id)
+        if account and account.username != "admin":
+            account.is_active = False
+            await db.execute(delete(ProjectMember).where(ProjectMember.user_id==account.id))
+            emp.user_id = None
     emp.updated_at = now_str()
     await db.commit()
     return success({"id": emp.id})
-
-
-# ---- Sync: mock fetch from external platforms ----
-_MOCK_PLATFORMS = {
-    "feishu": {
-        "name": "飞书",
-        "users": [
-            {"name": "王明", "email": "wangming@feishu.cn", "phone": "13800001001", "department": "工程部", "position": "高级开发工程师", "role": "developer"},
-            {"name": "李娜", "email": "lina@feishu.cn", "phone": "13800001002", "department": "产品部", "position": "产品经理", "role": "product"},
-            {"name": "张伟", "email": "zhangwei@feishu.cn", "phone": "13800001003", "department": "测试部", "position": "测试工程师", "role": "tester"},
-            {"name": "赵丽", "email": "zhaoli@feishu.cn", "phone": "13800001004", "department": "工程部", "position": "前端开发", "role": "developer"},
-            {"name": "陈强", "email": "chenqiang@feishu.cn", "phone": "13800001005", "department": "工程部", "position": "后端开发", "role": "developer"},
-        ],
-    },
-    "dingtalk": {
-        "name": "钉钉",
-        "users": [
-            {"name": "刘洋", "email": "liuyang@dingtalk.com", "phone": "13900002001", "department": "工程部", "position": "架构师", "role": "developer"},
-            {"name": "周芳", "email": "zhoufang@dingtalk.com", "phone": "13900002002", "department": "测试部", "position": "测试主管", "role": "tester"},
-            {"name": "吴鹏", "email": "wupeng@dingtalk.com", "phone": "13900002003", "department": "产品部", "position": "产品总监", "role": "product"},
-            {"name": "孙婷", "email": "sunting@dingtalk.com", "phone": "13900002004", "department": "设计部", "position": "UI设计师", "role": "product"},
-        ],
-    },
-    "wecom": {
-        "name": "企业微信",
-        "users": [
-            {"name": "黄磊", "email": "huanglei@wecom.work", "phone": "13700003001", "department": "运维部", "position": "运维工程师", "role": "developer"},
-            {"name": "杨帆", "email": "yangfan@wecom.work", "phone": "13700003002", "department": "工程部", "position": "全栈工程师", "role": "developer"},
-            {"name": "徐静", "email": "xujing@wecom.work", "phone": "13700003003", "department": "测试部", "position": "自动化测试", "role": "tester"},
-        ],
-    },
-}
-
-
-@router.get("/sync/platforms")
-async def list_sync_platforms():
-    return success([
-        {"key": k, "name": v["name"], "user_count": len(v["users"])}
-        for k, v in _MOCK_PLATFORMS.items()
-    ])
-
-
-@router.post("/sync/fetch")
-async def fetch_platform_users(body: dict, db: AsyncSession = Depends(get_db)):
-    platform = body.get("platform", "")
-    if platform not in _MOCK_PLATFORMS:
-        return fail(f"不支持的平台: {platform}")
-
-    result = await db.execute(select(Employee.email).where(Employee.email.isnot(None)))
-    existing_emails = {row[0] for row in result.all()}
-
-    platform_data = _MOCK_PLATFORMS[platform]
-    users = []
-    for u in platform_data["users"]:
-        ext_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
-        users.append({
-            **u,
-            "sync_id": ext_id,
-            "platform": platform,
-            "platform_name": platform_data["name"],
-            "already_exists": u["email"] in existing_emails,
-        })
-    return success({"platform": platform, "platform_name": platform_data["name"], "users": users})
-
-
-@router.post("/sync/import")
-async def import_platform_users(body: dict, db: AsyncSession = Depends(get_db)):
-    users = body.get("users", [])
-    platform = body.get("platform", "")
-    if not users:
-        return fail("没有可导入的人员")
-
-    incoming_emails = [u.get("email") for u in users if u.get("email")]
-    result = await db.execute(
-        select(Employee.email).where(Employee.email.in_(incoming_emails))
-    )
-    existing_emails = {row[0] for row in result.all()}
-
-    ts = now_str()
-    imported = []
-    skipped = []
-    for u in users:
-        if u.get("email") in existing_emails:
-            skipped.append(u.get("name", ""))
-            continue
-        emp = Employee(
-            name=u.get("name", ""), email=u.get("email"),
-            phone=u.get("phone"), position=u.get("position"),
-            department=u.get("department"),
-            role=u.get("role", "developer"), level="member",
-            sync_source=platform, sync_id=u.get("sync_id"),
-            status="active", created_at=ts, updated_at=ts,
-        )
-        db.add(emp)
-        imported.append(u.get("name", ""))
-    await db.commit()
-    return success({"imported": len(imported), "skipped": len(skipped),
-                     "imported_names": imported, "skipped_names": skipped})
 
 
 @router.post("/sync/enable-login/{emp_id}")
@@ -174,6 +81,8 @@ async def enable_employee_login(emp_id: int, db: AsyncSession = Depends(get_db))
     emp = await db.get(Employee, emp_id)
     if not emp:
         return fail("员工不存在")
+    if emp.status != "active":
+        return fail("员工未在职")
     if emp.user_id:
         return success({"message": "该员工已有登录账号", "user_id": emp.user_id})
 
@@ -182,20 +91,30 @@ async def enable_employee_login(emp_id: int, db: AsyncSession = Depends(get_db))
     user = existing_user.scalar_one_or_none()
 
     ts = now_str()
+    import secrets
+    password = secrets.token_urlsafe(16)
+    if username == "admin":
+        return fail("不能绑定管理员账号")
     if not user:
         user = User(
             username=username,
-            password=hash_password("123456"),
+            password=hash_password(password),
             is_active=emp.status == "active",
             created_at=ts, updated_at=ts,
         )
         db.add(user)
         await db.flush()
 
+    elif user.is_active:
+        return fail("账号已存在，请检查员工账号绑定")
+    else:
+        user.is_active = True
+        user.password = hash_password(password)
+    await db.execute(text("INSERT OR IGNORE INTO password_resets VALUES (:uid)"), {"uid": user.id})
     emp.user_id = user.id
     emp.updated_at = ts
     await db.commit()
-    return success({"user_id": user.id, "username": username, "default_password": "123456"})
+    return success({"user_id": user.id, "username": username, "default_password": password})
 
 
 @router.post("/sync/disable-login/{emp_id}")
@@ -206,8 +125,11 @@ async def disable_employee_login(emp_id: int, db: AsyncSession = Depends(get_db)
     if not emp.user_id:
         return success({"message": "该员工无登录账号"})
     user = await db.get(User, emp.user_id)
+    if user and user.username == "admin":
+        return fail("不能禁用管理员")
     if user:
         user.is_active = False
+        await db.execute(delete(ProjectMember).where(ProjectMember.user_id==user.id))
         user.updated_at = now_str()
     emp.user_id = None
     emp.updated_at = now_str()
@@ -220,6 +142,8 @@ async def delete_employee(emp_id: int, db: AsyncSession = Depends(get_db)):
     emp = await db.get(Employee, emp_id)
     if not emp:
         return fail("员工不存在")
+    if emp.user_id:
+        return fail("请先禁用登录账号")
     await db.delete(emp)
     await db.commit()
     return success(None)
@@ -255,7 +179,10 @@ async def list_schedules(
     end_date: str = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.core.project_scope import project
     stmt = select(Schedule).order_by(Schedule.schedule_date)
+    if project.get() is not None:
+        stmt = stmt.where(Schedule.project_id == project.get())
     if employee_id:
         stmt = stmt.where(Schedule.employee_id == employee_id)
     if start_date:

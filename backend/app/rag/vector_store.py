@@ -369,7 +369,7 @@ class ChromaVectorStore(VectorStore):
         result = self.collection.query(
             query_embeddings=[query_vector],
             n_results=max(1, top_k),
-            where=where or None,
+            where=({"$and": [{k: v} for k, v in where.items()]} if len(where) > 1 else where or None),
         )
         ids = (result.get("ids") or [[]])[0]
         docs = (result.get("documents") or [[]])[0]

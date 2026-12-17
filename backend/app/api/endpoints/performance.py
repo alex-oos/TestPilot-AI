@@ -18,7 +18,7 @@ async def list_scenarios(project_id: int = Query(None), db: AsyncSession = Depen
         stmt = stmt.where(PerfScenario.project_id == project_id)
     result = await db.execute(stmt)
     return success([{
-        "id": s.id, "name": s.name, "description": s.description,
+        "id": s.id, "project_id": s.project_id, "name": s.name, "description": s.description,
         "test_type": s.test_type, "target_url": s.target_url,
         "concurrency": s.concurrency, "duration_seconds": s.duration_seconds,
         "status": s.status, "created_at": s.created_at,
@@ -48,7 +48,7 @@ async def get_scenario(scenario_id: int, db: AsyncSession = Depends(get_db)):
     if not s:
         return fail("场景不存在")
     return success({
-        "id": s.id, "name": s.name, "description": s.description,
+        "id": s.id, "project_id": s.project_id, "name": s.name, "description": s.description,
         "test_type": s.test_type, "target_url": s.target_url,
         "concurrency": s.concurrency, "duration_seconds": s.duration_seconds,
         "ramp_up_seconds": s.ramp_up_seconds, "status": s.status,
@@ -107,7 +107,10 @@ async def create_script(scenario_id: int, body: dict, db: AsyncSession = Depends
 # ---- Executions ----
 @router.get("/executions")
 async def list_executions(scenario_id: int = Query(None), db: AsyncSession = Depends(get_db)):
+    from app.core.project_scope import project
     stmt = select(PerfExecution).order_by(PerfExecution.id.desc())
+    if project.get() is not None:
+        stmt = stmt.join(PerfScenario).where(PerfScenario.project_id == project.get())
     if scenario_id:
         stmt = stmt.where(PerfExecution.scenario_id == scenario_id)
     result = await db.execute(stmt)
